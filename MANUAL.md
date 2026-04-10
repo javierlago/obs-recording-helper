@@ -5,7 +5,6 @@
 - **OBS Studio 28 o superior** — [obsproject.com](https://obsproject.com)
 - **VLC Media Player** — [videolan.org](https://www.videolan.org)
 - **Windows 10 / 11**
-- **.NET Framework 4.8** — si Windows te avisa de que falta, descárgalo desde [aquí](https://dotnet.microsoft.com/download/dotnet-framework/net48)
 
 ---
 
