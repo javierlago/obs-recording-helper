@@ -51,27 +51,36 @@ namespace ObsHelper
             if (State != ObsConnectionState.Disconnected)
                 throw new InvalidOperationException("Ya está conectado o conectando.");
 
+            Logger.Info($"Conectando a OBS WebSocket en ws://{host}:{port}");
             SetState(ObsConnectionState.Connecting);
 
             _cts = new CancellationTokenSource();
             _ws  = new ClientWebSocket();
 
             await _ws.ConnectAsync(new Uri("ws://" + host + ":" + port), _cts.Token);
+            Logger.Info("TCP conectado. Esperando Hello...");
 
             // Paso 1: Recibir Hello (op=0)
             var hello     = await ReceiveMessageAsync(_cts.Token);
             var helloData = hello?["d"] as JObject;
+            Logger.Debug($"Hello recibido: {hello}");
 
             // Paso 2: Calcular autenticación si es necesaria
             string authString = null;
             if (helloData?["authentication"] != null)
             {
+                Logger.Info("OBS requiere autenticación. Calculando hash...");
                 if (string.IsNullOrEmpty(password))
                     throw new Exception("OBS requiere contraseña pero no se proporcionó ninguna.");
 
                 string salt      = helloData["authentication"]["salt"].Value<string>();
                 string challenge = helloData["authentication"]["challenge"].Value<string>();
                 authString = ComputeAuth(password, salt, challenge);
+                Logger.Info("Hash de autenticación calculado correctamente.");
+            }
+            else
+            {
+                Logger.Info("OBS no requiere autenticación.");
             }
 
             // Paso 3: Enviar Identify (op=1)
@@ -82,15 +91,19 @@ namespace ObsHelper
             };
             if (authString != null) identifyPayload["authentication"] = authString;
 
+            Logger.Debug("Enviando Identify (op=1)...");
             await SendRawAsync(
                 new JObject { ["op"] = 1, ["d"] = identifyPayload }.ToString(),
                 _cts.Token);
 
             // Paso 4: Esperar Identified (op=2)
             var identified = await ReceiveMessageAsync(_cts.Token);
+            Logger.Debug($"Identified recibido: {identified}");
+
             if (identified?["op"]?.Value<int>() != 2)
                 throw new Exception("Handshake fallido. Verifica la contraseña de OBS WebSocket.");
 
+            Logger.Info("Handshake completado. Conexión establecida.");
             SetState(ObsConnectionState.Connected);
 
             // Iniciar bucle de recepción en background
@@ -104,6 +117,7 @@ namespace ObsHelper
         {
             if (State == ObsConnectionState.Disconnected) return;
 
+            Logger.Info("Desconectando de OBS WebSocket...");
             _cts?.Cancel();
 
             if (_ws?.State == WebSocketState.Open)
@@ -113,7 +127,10 @@ namespace ObsHelper
                     using (var t = new CancellationTokenSource(2000))
                         await _ws.CloseAsync(WebSocketCloseStatus.NormalClosure, string.Empty, t.Token);
                 }
-                catch { }
+                catch (Exception ex)
+                {
+                    Logger.Warn("Excepción al cerrar WebSocket limpiamente: " + ex.Message);
+                }
             }
 
             if (_receiveTask != null)
@@ -125,7 +142,7 @@ namespace ObsHelper
             _ws?.Dispose();
             _ws = null;
 
-            // El finally del receive loop puede haberlo seteado ya; solo forzar si no
+            Logger.Info("Desconectado.");
             if (State != ObsConnectionState.Disconnected)
                 SetState(ObsConnectionState.Disconnected);
         }
@@ -154,6 +171,7 @@ namespace ObsHelper
             var    tcs = new TaskCompletionSource<JObject>();
             lock (_pending) _pending[id] = tcs;
 
+            Logger.Debug($"Enviando request: {requestType} (id={id})");
             await SendRawAsync(new JObject
             {
                 ["op"] = 6,
@@ -165,30 +183,43 @@ namespace ObsHelper
             if (await Task.WhenAny(tcs.Task, timeout) == timeout)
             {
                 lock (_pending) _pending.Remove(id);
+                Logger.Error($"Timeout esperando respuesta de OBS para: {requestType}");
                 throw new TimeoutException("OBS no respondió a tiempo.");
             }
 
-            return await tcs.Task;
+            var result = await tcs.Task;
+            Logger.Debug($"Respuesta recibida para {requestType}: {result}");
+            return result;
         }
 
         private async Task ReceiveLoopAsync(CancellationToken ct)
         {
+            Logger.Info("Bucle de recepción iniciado.");
             try
             {
                 while (!ct.IsCancellationRequested && _ws?.State == WebSocketState.Open)
                 {
                     var msg = await ReceiveMessageAsync(ct);
-                    if (msg == null) break;
+                    if (msg == null)
+                    {
+                        Logger.Warn("WebSocket cerrado por el servidor (mensaje nulo).");
+                        break;
+                    }
                     HandleMessage(msg);
                 }
             }
-            catch (OperationCanceledException) { }
+            catch (OperationCanceledException)
+            {
+                Logger.Info("Bucle de recepción cancelado (desconexión solicitada).");
+            }
             catch (Exception ex)
             {
+                Logger.Error("Error inesperado en el bucle de recepción.", ex);
                 RaiseEvent(ErrorOccurred, "Conexión perdida: " + ex.Message);
             }
             finally
             {
+                Logger.Info("Bucle de recepción terminado.");
                 lock (_pending)
                 {
                     foreach (var kv in _pending) kv.Value.TrySetCanceled();
@@ -215,19 +246,33 @@ namespace ObsHelper
                         if (!_pending.TryGetValue(reqId, out tcs)) break;
                         _pending.Remove(reqId);
                     }
+
+                    bool success = msg["d"]?["requestStatus"]?["result"]?.Value<bool>() ?? false;
+                    string code  = msg["d"]?["requestStatus"]?["code"]?.ToString() ?? "?";
+                    if (!success)
+                        Logger.Warn($"OBS respondió con error al request {reqId}: code={code}, msg={msg["d"]?["requestStatus"]?["comment"]}");
+
                     tcs.TrySetResult(msg["d"]?["responseData"] as JObject ?? new JObject());
                     break;
                 }
                 case 5: // Event
                 {
-                    if (msg["d"]?["eventType"]?.Value<string>() == "RecordStateChanged")
+                    string eventType = msg["d"]?["eventType"]?.Value<string>();
+                    Logger.Debug($"Evento recibido: {eventType}");
+
+                    if (eventType == "RecordStateChanged")
                     {
-                        bool active = msg["d"]?["eventData"]?["outputActive"]?.Value<bool>() ?? false;
+                        bool active    = msg["d"]?["eventData"]?["outputActive"]?.Value<bool>() ?? false;
+                        string outState = msg["d"]?["eventData"]?["outputState"]?.Value<string>() ?? "?";
+                        Logger.Info($"RecordStateChanged → outputActive={active}, outputState={outState}");
                         IsRecording = active;
                         RaiseEvent(RecordingStateChanged, IsRecording);
                     }
                     break;
                 }
+                default:
+                    Logger.Debug($"Mensaje recibido con op={op} (ignorado)");
+                    break;
             }
         }
 

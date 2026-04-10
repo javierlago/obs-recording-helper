@@ -31,9 +31,13 @@ namespace ObsHelper
 
         public MainForm()
         {
+            Logger.SessionStart();
+            Logger.Info("Iniciando OBS Recording Helper...");
+
             string iniPath = Path.Combine(Application.StartupPath, "settings.ini");
             _settings = new SettingsManager(iniPath);
             _settings.Load();
+            Logger.Info($"Configuración cargada — ObsFolder={_settings.ObsFolder} | WsHost={_settings.ObsWsHost}:{_settings.ObsWsPort}");
 
             BuildUI();
             RefreshLastFile();
@@ -529,10 +533,10 @@ namespace ObsHelper
             }
             catch (Exception ex)
             {
+                Logger.Error("Fallo al conectar con OBS.", ex);
                 SetStatus("Error al conectar: " + ex.Message, Color.OrangeRed);
-                // Restaurar estado de botones si la conexión falló
-                _btnConnect.Enabled    = true;
-                _btnDisconnect.Enabled = false;
+                _btnConnect.Enabled     = true;
+                _btnDisconnect.Enabled  = false;
                 _lblObsStatus.Text      = "●  Desconectado";
                 _lblObsStatus.ForeColor = Color.Gray;
             }
@@ -546,30 +550,35 @@ namespace ObsHelper
             }
             catch (Exception ex)
             {
+                Logger.Error("Fallo al desconectar de OBS.", ex);
                 SetStatus("Error al desconectar: " + ex.Message, Color.OrangeRed);
             }
         }
 
         private async void BtnStartRecord_Click(object sender, EventArgs e)
         {
+            Logger.Info("Usuario pulsó Iniciar Grabación.");
             try
             {
                 await _obsClient.StartRecordingAsync();
             }
             catch (Exception ex)
             {
+                Logger.Error("Fallo al iniciar grabación.", ex);
                 SetStatus("Error al iniciar grabación: " + ex.Message, Color.OrangeRed);
             }
         }
 
         private async void BtnStopRecord_Click(object sender, EventArgs e)
         {
+            Logger.Info("Usuario pulsó Detener Grabación.");
             try
             {
                 await _obsClient.StopRecordingAsync();
             }
             catch (Exception ex)
             {
+                Logger.Error("Fallo al detener grabación.", ex);
                 SetStatus("Error al detener grabación: " + ex.Message, Color.OrangeRed);
             }
         }
@@ -657,20 +666,22 @@ namespace ObsHelper
 
         private void BtnSave_Click(object sender, EventArgs e)
         {
-            _settings.ObsFolder = _txtObsFolder.Text.Trim();
-            _settings.VlcPath   = _txtVlcPath.Text.Trim();
-            _settings.ObsWsHost = _txtObsWsHost.Text.Trim();
+            _settings.ObsFolder     = _txtObsFolder.Text.Trim();
+            _settings.VlcPath       = _txtVlcPath.Text.Trim();
+            _settings.ObsWsHost     = _txtObsWsHost.Text.Trim();
             _settings.ObsWsPassword = _txtObsWsPassword.Text;
 
             if (int.TryParse(_txtObsWsPort.Text.Trim(), out int port) && port > 0 && port < 65536)
                 _settings.ObsWsPort = port;
             else
             {
+                Logger.Warn("Puerto WebSocket inválido introducido: " + _txtObsWsPort.Text);
                 SetStatus("Puerto WebSocket inválido. Usa un número entre 1 y 65535.", Color.OrangeRed);
                 return;
             }
 
             _settings.Save();
+            Logger.Info($"Configuración guardada — ObsFolder={_settings.ObsFolder} | WsHost={_settings.ObsWsHost}:{_settings.ObsWsPort}");
             SetStatus("Configuración guardada.", Color.FromArgb(16, 124, 16));
             RefreshLastFile();
         }
@@ -682,11 +693,13 @@ namespace ObsHelper
         protected override async void OnFormClosing(FormClosingEventArgs e)
         {
             base.OnFormClosing(e);
+            Logger.Info("Cerrando aplicación...");
             if (_obsClient != null)
             {
                 try { await _obsClient.DisconnectAsync(); } catch { }
                 _obsClient.Dispose();
             }
+            Logger.Info("Aplicación cerrada.");
         }
     }
 }
