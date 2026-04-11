@@ -395,6 +395,7 @@ namespace ObsHelper
                     _btnStartRecord.Enabled = true;
                     _btnStopRecord.Enabled  = true;
                     SetStatus("Conectado a OBS WebSocket.", Color.FromArgb(16, 124, 16));
+                    _ = SyncFolderFromObsAsync();
                     break;
 
                 case ObsConnectionState.Disconnected:
@@ -598,7 +599,7 @@ namespace ObsHelper
             }
         }
 
-        private void BtnSave_Click(object sender, EventArgs e)
+        private async void BtnSave_Click(object sender, EventArgs e)
         {
             _settings.ObsFolder     = _txtObsFolder.Text.Trim();
             _settings.VlcPath       = _txtVlcPath.Text.Trim();
@@ -616,9 +617,49 @@ namespace ObsHelper
 
             _settings.Save();
             Logger.Info($"Configuración guardada — ObsFolder={_settings.ObsFolder} | WsHost={_settings.ObsWsHost}:{_settings.ObsWsPort}");
-            SetStatus("Configuración guardada.", Color.FromArgb(16, 124, 16));
+
+            if (_obsClient?.State == ObsConnectionState.Connected)
+            {
+                try
+                {
+                    await _obsClient.SetRecordDirectoryAsync(_settings.ObsFolder);
+                    Logger.Info($"Carpeta de grabación actualizada en OBS: {_settings.ObsFolder}");
+                    SetStatus("Configuración guardada y sincronizada con OBS.", Color.FromArgb(16, 124, 16));
+                }
+                catch (Exception ex)
+                {
+                    Logger.Warn("No se pudo sincronizar la carpeta con OBS: " + ex.Message);
+                    SetStatus("Carpeta guardada, pero no se pudo sincronizar con OBS: " + ex.Message, Color.DarkOrange);
+                }
+            }
+            else
+            {
+                SetStatus("Configuración guardada.", Color.FromArgb(16, 124, 16));
+            }
+
             RefreshLastFile();
             UpdateDiskSpace();
+        }
+
+        private async Task SyncFolderFromObsAsync()
+        {
+            try
+            {
+                string obsDir = await _obsClient.GetRecordDirectoryAsync();
+                if (string.IsNullOrEmpty(obsDir) || obsDir == _settings.ObsFolder) return;
+
+                _settings.ObsFolder = obsDir;
+                _settings.Save();
+                _txtObsFolder.Text = obsDir;
+                RefreshLastFile();
+                UpdateDiskSpace();
+                Logger.Info($"Carpeta sincronizada desde OBS: {obsDir}");
+                SetStatus($"Carpeta sincronizada desde OBS: {obsDir}", Color.FromArgb(61, 185, 110));
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn("No se pudo leer la carpeta de grabación de OBS: " + ex.Message);
+            }
         }
 
         // ─────────────────────────────────────────────────────────────────────

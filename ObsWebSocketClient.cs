@@ -158,11 +158,23 @@ namespace ObsHelper
             RaiseEvent(RecordingStateChanged, IsRecording);
         }
 
+        public async Task<string> GetRecordDirectoryAsync()
+        {
+            var resp = await SendRequestAsync("GetRecordDirectory");
+            return resp?["recordDirectory"]?.Value<string>();
+        }
+
+        public Task SetRecordDirectoryAsync(string path)
+        {
+            return SendRequestAsync("SetRecordDirectory",
+                new JObject { ["recordDirectory"] = path });
+        }
+
         // ─────────────────────────────────────────────────────────────────────
         // Internos
         // ─────────────────────────────────────────────────────────────────────
 
-        private async Task<JObject> SendRequestAsync(string requestType)
+        private async Task<JObject> SendRequestAsync(string requestType, JObject requestData = null)
         {
             if (_ws?.State != WebSocketState.Open)
                 throw new InvalidOperationException("No hay conexión activa con OBS.");
@@ -172,11 +184,9 @@ namespace ObsHelper
             lock (_pending) _pending[id] = tcs;
 
             Logger.Debug($"Enviando request: {requestType} (id={id})");
-            await SendRawAsync(new JObject
-            {
-                ["op"] = 6,
-                ["d"]  = new JObject { ["requestType"] = requestType, ["requestId"] = id }
-            }.ToString(), _cts.Token);
+            var d = new JObject { ["requestType"] = requestType, ["requestId"] = id };
+            if (requestData != null) d["requestData"] = requestData;
+            await SendRawAsync(new JObject { ["op"] = 6, ["d"] = d }.ToString(), _cts.Token);
 
             // Esperar respuesta con timeout de 5 segundos
             var timeout = Task.Delay(5000);
