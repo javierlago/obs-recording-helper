@@ -7,11 +7,12 @@ namespace ObsHelper
     {
         private readonly string _iniPath;
 
-        public string ObsFolder     { get; set; }
-        public string VlcPath       { get; set; }
-        public string ObsWsHost     { get; set; }
-        public int    ObsWsPort     { get; set; }
-        public string ObsWsPassword { get; set; }
+        public string ObsFolder      { get; set; }
+        public string VlcPath        { get; set; }
+        public string ObsWsHost      { get; set; }
+        public int    ObsWsPort      { get; set; }
+        public string ObsWsPassword  { get; set; }
+        public int    WebServerPort  { get; set; }
 
         public SettingsManager(string iniPath)
         {
@@ -21,6 +22,7 @@ namespace ObsHelper
             ObsWsHost     = "localhost";
             ObsWsPort     = 4455;
             ObsWsPassword = string.Empty;
+            WebServerPort = 8080;
         }
 
         public void Load()
@@ -39,6 +41,7 @@ namespace ObsHelper
                 else if (key == "obs-ws-host")    ObsWsHost     = val;
                 else if (key == "obs-ws-port")    { if (int.TryParse(val, out int p)) ObsWsPort = p; }
                 else if (key == "obs-ws-password") ObsWsPassword = val;
+                else if (key == "web-server-port") { if (int.TryParse(val, out int wp)) WebServerPort = wp; }
             }
         }
 
@@ -50,7 +53,8 @@ namespace ObsHelper
                 "vlc-path="        + VlcPath,
                 "obs-ws-host="     + ObsWsHost,
                 "obs-ws-port="     + ObsWsPort,
-                "obs-ws-password=" + ObsWsPassword
+                "obs-ws-password=" + ObsWsPassword,
+                "web-server-port=" + WebServerPort
             });
         }
 

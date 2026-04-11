@@ -1,33 +1,30 @@
 using System;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
 using System.Windows.Forms;
+using Newtonsoft.Json.Linq;
+using QRCoder;
 
 namespace ObsHelper
 {
-    public class MainForm : Form
+    public partial class MainForm : Form
     {
-        private SettingsManager        _settings;
-        private Label                  _lblLastFile;
-        private TextBox                _txtObsFolder;
-        private TextBox                _txtVlcPath;
-        private TextBox                _txtObsWsHost;
-        private TextBox                _txtObsWsPort;
-        private TextBox                _txtObsWsPassword;
-        private ToolStripStatusLabel   _statusLabel;
-        private TabControl             _tabControl;
+        private SettingsManager    _settings;
+        private ObsWebSocketClient _obsClient;
+        private Timer              _diskTimer;
+        private double             _diskUsedPercent;
+        private WebServer          _webServer;
 
-        // OBS WebSocket
-        private ObsWebSocketClient     _obsClient;
-        private Label                  _lblObsStatus;
-        private Label                  _lblRecordStatus;
-        private Button                 _btnConnect;
-        private Button                 _btnDisconnect;
-        private Button                 _btnStartRecord;
-        private Button                 _btnStopRecord;
+        // Estado accesible desde el hilo del servidor HTTP
+        private volatile bool _isObsConnected;
+        private volatile bool _isRecording;
+        private string _lastFileForApi;
+        private string _lastFilePathForApi;
+        private readonly object _apiLock = new object();
 
         public MainForm()
         {
@@ -39,10 +36,23 @@ namespace ObsHelper
             _settings.Load();
             Logger.Info($"Configuración cargada — ObsFolder={_settings.ObsFolder} | WsHost={_settings.ObsWsHost}:{_settings.ObsWsPort}");
 
-            BuildUI();
-            RefreshLastFile();
+            InitializeComponent();
 
-            // Crear cliente OBS (debe hacerse tras BuildUI para capturar el SynchronizationContext)
+            // Aplicar configuración guardada a los controles
+            _txtObsFolder.Text     = _settings.ObsFolder;
+            _txtVlcPath.Text       = _settings.VlcPath;
+            _txtObsWsHost.Text     = _settings.ObsWsHost;
+            _txtObsWsPort.Text     = _settings.ObsWsPort.ToString();
+            _txtObsWsPassword.Text = _settings.ObsWsPassword;
+
+            RefreshLastFile();
+            UpdateDiskSpace();
+
+            _diskTimer          = new Timer { Interval = 30_000 };
+            _diskTimer.Tick    += (s, e) => UpdateDiskSpace();
+            _diskTimer.Start();
+
+            // Crear cliente OBS (debe hacerse tras InitializeComponent para capturar el SynchronizationContext)
             _obsClient = new ObsWebSocketClient();
             _obsClient.ConnectionStateChanged += OnObsConnectionStateChanged;
             _obsClient.RecordingStateChanged  += OnObsRecordingStateChanged;
@@ -56,344 +66,233 @@ namespace ObsHelper
         }
 
         // ─────────────────────────────────────────────────────────────────────
-        // Construcción de UI
+        // Servidor web móvil
         // ─────────────────────────────────────────────────────────────────────
 
-        private void BuildUI()
+        private void BtnToggleServer_Click(object sender, EventArgs e)
         {
-            Text            = "OBS Recording Helper";
-            Size            = new Size(462, 540);
-            MinimumSize     = new Size(462, 540);
-            MaximumSize     = new Size(462, 540);
-            FormBorderStyle = FormBorderStyle.FixedSingle;
-            MaximizeBox     = false;
-            StartPosition   = FormStartPosition.CenterScreen;
-            Font            = new Font("Segoe UI", 9f);
-
-            var strip = new StatusStrip { SizingGrip = false };
-            _statusLabel = new ToolStripStatusLabel("Listo") { Spring = true, TextAlign = ContentAlignment.MiddleLeft };
-            strip.Items.Add(_statusLabel);
-            Controls.Add(strip);
-
-            _tabControl         = new TabControl { Dock = DockStyle.Fill, Font = new Font("Segoe UI", 9f) };
-            var tabRecording    = new TabPage("  Grabación  ");
-            var tabObs          = new TabPage("  OBS Control  ");
-            var tabConfig       = new TabPage("  Configuración  ");
-
-            BuildRecordingTab(tabRecording);
-            BuildObsTab(tabObs);
-            BuildConfigTab(tabConfig);
-
-            _tabControl.TabPages.Add(tabRecording);
-            _tabControl.TabPages.Add(tabObs);
-            _tabControl.TabPages.Add(tabConfig);
-            Controls.Add(_tabControl);
+            if (_webServer != null && _webServer.IsRunning)
+                StopWebServer();
+            else
+                StartWebServer();
         }
 
-        private void BuildRecordingTab(TabPage tab)
+        private void StartWebServer()
         {
-            // ── Panel de info ─────────────────────────────────────────────────
-            var pnlInfo = new Panel
+            try
             {
-                Location    = new Point(14, 12),
-                Size        = new Size(416, 52),
-                BorderStyle = BorderStyle.FixedSingle,
-                BackColor   = Color.FromArgb(245, 245, 245)
-            };
-            pnlInfo.Controls.Add(new Label
+                _webServer = new WebServer(
+                    _settings.WebServerPort,
+                    GetStatusJson,
+                    () => _obsClient.StartRecordingAsync(),
+                    () => _obsClient.StopRecordingAsync(),
+                    () => Task.Run(() => Invoke(new Action(async () =>
+                    {
+                        try { await _obsClient.ConnectAsync(_settings.ObsWsHost, _settings.ObsWsPort, _settings.ObsWsPassword); }
+                        catch (Exception ex) { SetStatus("Error al conectar desde móvil: " + ex.Message, Color.OrangeRed); }
+                    }))),
+                    () => Task.Run(() => Invoke(new Action(async () =>
+                    {
+                        try { await _obsClient.DisconnectAsync(); }
+                        catch (Exception ex) { SetStatus("Error al desconectar desde móvil: " + ex.Message, Color.OrangeRed); }
+                    })))
+                );
+
+                _webServer.Start();
+
+                string ip  = WebServer.GetLocalIp();
+                string url = $"http://{ip}:{_settings.WebServerPort}";
+
+                lblQrUrl.Text = url;
+                picQr.Image   = GenerateQr(url);
+                picQr.Visible           = true;
+                lblQrPlaceholder.Visible = false;
+
+                btnToggleServer.Text       = "Detener servidor";
+                btnToggleServer.ColorStart = Color.FromArgb(183, 28, 28);
+                btnToggleServer.ColorEnd   = Color.FromArgb(139, 10, 10);
+                btnToggleServer.Invalidate();
+
+                SetStatus($"Servidor móvil iniciado en {url}", Color.FromArgb(61, 185, 110));
+                Logger.Info($"WebServer iniciado en {url}");
+            }
+            catch (Exception ex)
             {
-                Text      = "Último archivo detectado:",
-                Location  = new Point(8, 5),
-                Size      = new Size(260, 16),
-                Font      = new Font("Segoe UI", 7.5f),
-                ForeColor = Color.Gray,
-                AutoSize  = false
-            });
-            _lblLastFile = new Label
-            {
-                Location  = new Point(8, 23),
-                Size      = new Size(398, 18),
-                Text      = "Sin archivos detectados",
-                Font      = new Font("Segoe UI", 9f, FontStyle.Bold),
-                ForeColor = Color.Gray,
-                AutoSize  = false
-            };
-            pnlInfo.Controls.Add(_lblLastFile);
-
-            // ── Botones de acción ─────────────────────────────────────────────
-            const int bw = 203, bh = 74, gap = 10, left = 14, top = 76;
-
-            var btnPlay  = MakeButton("▶   Reproducir",         Color.FromArgb(0,   120, 215));
-            var btnClose = MakeButton("■   Cerrar Reproductor",  Color.FromArgb(96,  96,  96));
-            var btnKeep  = MakeButton("✓   Conservar",           Color.FromArgb(16,  124, 16));
-            var btnDel   = MakeButton("✕   Eliminar",            Color.FromArgb(196, 43,  28));
-
-            btnPlay .Location = new Point(left,            top);
-            btnClose.Location = new Point(left + bw + gap, top);
-            btnKeep .Location = new Point(left,            top + bh + gap);
-            btnDel  .Location = new Point(left + bw + gap, top + bh + gap);
-
-            foreach (var b in new[] { btnPlay, btnClose, btnKeep, btnDel })
-                b.Size = new Size(bw, bh);
-
-            btnPlay .Click += BtnPlay_Click;
-            btnClose.Click += BtnClose_Click;
-            btnKeep .Click += BtnKeep_Click;
-            btnDel  .Click += BtnDelete_Click;
-
-            // ── Botón Actualizar ──────────────────────────────────────────────
-            var btnRefresh = new Button
-            {
-                Text      = "↻  Actualizar",
-                Location  = new Point(left, top + (bh + gap) * 2),
-                Size      = new Size(bw * 2 + gap, 28),
-                FlatStyle = FlatStyle.System
-            };
-            btnRefresh.Click += (s, e) => RefreshLastFile();
-
-            tab.Controls.AddRange(new Control[] { pnlInfo, btnPlay, btnClose, btnKeep, btnDel, btnRefresh });
+                Logger.Error("Error al iniciar el servidor web.", ex);
+                SetStatus("Error al iniciar el servidor: " + ex.Message, Color.OrangeRed);
+            }
         }
 
-        private void BuildObsTab(TabPage tab)
+        private void StopWebServer()
         {
-            const int left = 14;
+            _webServer?.Stop();
+            _webServer?.Dispose();
+            _webServer = null;
 
-            // ── Panel estado de conexión ──────────────────────────────────────
-            var pnlConn = new Panel
-            {
-                Location    = new Point(left, 12),
-                Size        = new Size(416, 50),
-                BorderStyle = BorderStyle.FixedSingle,
-                BackColor   = Color.FromArgb(245, 245, 245)
-            };
-            pnlConn.Controls.Add(new Label
-            {
-                Text      = "Estado de conexión OBS:",
-                Location  = new Point(8, 5),
-                Size      = new Size(260, 16),
-                Font      = new Font("Segoe UI", 7.5f),
-                ForeColor = Color.Gray,
-                AutoSize  = false
-            });
-            _lblObsStatus = new Label
-            {
-                Text      = "●  Desconectado",
-                Location  = new Point(8, 24),
-                Size      = new Size(398, 18),
-                Font      = new Font("Segoe UI", 9.5f, FontStyle.Bold),
-                ForeColor = Color.Gray,
-                AutoSize  = false
-            };
-            pnlConn.Controls.Add(_lblObsStatus);
+            picQr.Image?.Dispose();
+            picQr.Image            = null;
+            picQr.Visible          = false;
+            lblQrPlaceholder.Visible = true;
+            lblQrUrl.Text          = "Servidor detenido";
 
-            // ── Botones conectar / desconectar ────────────────────────────────
-            const int bw = 203, gap = 10;
+            btnToggleServer.Text       = "Iniciar servidor";
+            btnToggleServer.ColorStart = Color.FromArgb(0, 120, 212);
+            btnToggleServer.ColorEnd   = Color.FromArgb(0, 90, 158);
+            btnToggleServer.Invalidate();
 
-            _btnConnect = new Button
-            {
-                Text      = "Conectar",
-                Location  = new Point(left, 72),
-                Size      = new Size(bw, 36),
-                BackColor = Color.FromArgb(0, 120, 215),
-                ForeColor = Color.White,
-                FlatStyle = FlatStyle.Flat,
-                Font      = new Font("Segoe UI", 9.5f, FontStyle.Bold),
-                Cursor    = Cursors.Hand
-            };
-            _btnConnect.FlatAppearance.BorderSize = 0;
-            _btnConnect.Click += BtnConnect_Click;
-
-            _btnDisconnect = new Button
-            {
-                Text      = "Desconectar",
-                Location  = new Point(left + bw + gap, 72),
-                Size      = new Size(bw, 36),
-                BackColor = Color.FromArgb(96, 96, 96),
-                ForeColor = Color.White,
-                FlatStyle = FlatStyle.Flat,
-                Font      = new Font("Segoe UI", 9.5f, FontStyle.Bold),
-                Cursor    = Cursors.Hand,
-                Enabled   = false
-            };
-            _btnDisconnect.FlatAppearance.BorderSize = 0;
-            _btnDisconnect.Click += BtnDisconnect_Click;
-
-            // ── Separador ─────────────────────────────────────────────────────
-            var sep = new Panel
-            {
-                Location  = new Point(left, 118),
-                Size      = new Size(416, 1),
-                BackColor = Color.FromArgb(210, 210, 210)
-            };
-
-            // ── Panel estado de grabación ─────────────────────────────────────
-            var pnlRec = new Panel
-            {
-                Location    = new Point(left, 129),
-                Size        = new Size(416, 50),
-                BorderStyle = BorderStyle.FixedSingle,
-                BackColor   = Color.FromArgb(245, 245, 245)
-            };
-            pnlRec.Controls.Add(new Label
-            {
-                Text      = "Estado de grabación:",
-                Location  = new Point(8, 5),
-                Size      = new Size(260, 16),
-                Font      = new Font("Segoe UI", 7.5f),
-                ForeColor = Color.Gray,
-                AutoSize  = false
-            });
-            _lblRecordStatus = new Label
-            {
-                Text      = "●  Inactiva",
-                Location  = new Point(8, 24),
-                Size      = new Size(398, 18),
-                Font      = new Font("Segoe UI", 9.5f, FontStyle.Bold),
-                ForeColor = Color.Gray,
-                AutoSize  = false
-            };
-            pnlRec.Controls.Add(_lblRecordStatus);
-
-            // ── Botones iniciar / detener grabación ───────────────────────────
-            _btnStartRecord = MakeButton("⬤   Iniciar Grabación", Color.FromArgb(16, 124, 16));
-            _btnStartRecord.Location = new Point(left, 189);
-            _btnStartRecord.Size     = new Size(416, 80);
-            _btnStartRecord.Enabled  = false;
-            _btnStartRecord.Click   += BtnStartRecord_Click;
-
-            _btnStopRecord = MakeButton("■   Detener Grabación", Color.FromArgb(196, 43, 28));
-            _btnStopRecord.Location  = new Point(left, 279);
-            _btnStopRecord.Size      = new Size(416, 80);
-            _btnStopRecord.Enabled   = false;
-            _btnStopRecord.Click    += BtnStopRecord_Click;
-
-            tab.Controls.AddRange(new Control[]
-            {
-                pnlConn, _btnConnect, _btnDisconnect,
-                sep,
-                pnlRec, _btnStartRecord, _btnStopRecord
-            });
+            SetStatus("Servidor móvil detenido.");
+            Logger.Info("WebServer detenido.");
         }
 
-        private void BuildConfigTab(TabPage tab)
+        private string GetStatusJson()
         {
-            int y = 20;
+            string file, path;
+            lock (_apiLock) { file = _lastFileForApi; path = _lastFilePathForApi; }
 
-            // ── Carpeta OBS ───────────────────────────────────────────────────
-            tab.Controls.Add(MakeLabel("Carpeta de grabaciones OBS:", ref y));
-            _txtObsFolder    = new TextBox { Location = new Point(14, y), Size = new Size(342, 22), Text = _settings.ObsFolder };
-            var btnBrowseObs = new Button  { Text = "...", Location = new Point(360, y - 1), Size = new Size(70, 24) };
-            btnBrowseObs.Click += BtnBrowseObs_Click;
-            tab.Controls.AddRange(new Control[] { _txtObsFolder, btnBrowseObs });
-            y += 40;
-
-            // ── Ruta VLC ──────────────────────────────────────────────────────
-            tab.Controls.Add(MakeLabel("Ruta del ejecutable de VLC:", ref y));
-            _txtVlcPath      = new TextBox { Location = new Point(14, y), Size = new Size(342, 22), Text = _settings.VlcPath };
-            var btnBrowseVlc = new Button  { Text = "...", Location = new Point(360, y - 1), Size = new Size(70, 24) };
-            btnBrowseVlc.Click += BtnBrowseVlc_Click;
-            tab.Controls.AddRange(new Control[] { _txtVlcPath, btnBrowseVlc });
-            y += 40;
-
-            var btnDetect = new Button { Text = "Detectar VLC automáticamente", Location = new Point(14, y), Size = new Size(230, 28), FlatStyle = FlatStyle.System };
-            btnDetect.Click += BtnDetectVlc_Click;
-            tab.Controls.Add(btnDetect);
-            y += 46;
-
-            // ── Separador ─────────────────────────────────────────────────────
-            tab.Controls.Add(new Panel { Location = new Point(14, y), Size = new Size(416, 1), BackColor = Color.FromArgb(210, 210, 210) });
-            y += 14;
-
-            // ── Sección WebSocket OBS ─────────────────────────────────────────
-            tab.Controls.Add(new Label
+            var obj = new JObject
             {
-                Text      = "WebSocket OBS",
-                Location  = new Point(14, y),
-                Size      = new Size(416, 18),
-                Font      = new Font("Segoe UI", 9f, FontStyle.Bold),
-                ForeColor = Color.FromArgb(0, 90, 170),
-                AutoSize  = false
-            });
-            y += 24;
-
-            // Host + Puerto en la misma línea
-            tab.Controls.Add(new Label { Text = "Host:", Location = new Point(14, y), Size = new Size(32, 18), AutoSize = false });
-            _txtObsWsHost = new TextBox { Location = new Point(50, y - 2), Size = new Size(220, 22), Text = _settings.ObsWsHost };
-            tab.Controls.Add(new Label { Text = "Puerto:", Location = new Point(280, y), Size = new Size(46, 18), AutoSize = false });
-            _txtObsWsPort = new TextBox { Location = new Point(330, y - 2), Size = new Size(100, 22), Text = _settings.ObsWsPort.ToString() };
-            tab.Controls.AddRange(new Control[] { _txtObsWsHost, _txtObsWsPort });
-            y += 34;
-
-            tab.Controls.Add(MakeLabel("Contraseña WebSocket (si la tienes):", ref y));
-            _txtObsWsPassword = new TextBox
-            {
-                Location      = new Point(14, y),
-                Size          = new Size(416, 22),
-                Text          = _settings.ObsWsPassword,
-                PasswordChar  = '●'
+                ["obsConnected"] = _isObsConnected,
+                ["recording"]    = _isRecording,
+                ["lastFile"]     = file,
+                ["lastFilePath"] = path
             };
-            tab.Controls.Add(_txtObsWsPassword);
-            y += 40;
+            return obj.ToString(Newtonsoft.Json.Formatting.None);
+        }
 
-            // ── Separador ─────────────────────────────────────────────────────
-            tab.Controls.Add(new Panel { Location = new Point(14, y), Size = new Size(416, 1), BackColor = Color.FromArgb(210, 210, 210) });
-            y += 14;
-
-            // ── Guardar ───────────────────────────────────────────────────────
-            var btnSave = new Button
+        private static Bitmap GenerateQr(string url)
+        {
+            using (var gen  = new QRCodeGenerator())
+            using (var data = gen.CreateQrCode(url, QRCodeGenerator.ECCLevel.Q))
             {
-                Text      = "Guardar configuración",
-                Location  = new Point(14, y),
-                Size      = new Size(416, 36),
-                BackColor = Color.FromArgb(0, 120, 215),
-                ForeColor = Color.White,
-                FlatStyle = FlatStyle.Flat,
-                Font      = new Font("Segoe UI", 10f, FontStyle.Bold),
-                Cursor    = Cursors.Hand
-            };
-            btnSave.FlatAppearance.BorderSize = 0;
-            btnSave.Click += BtnSave_Click;
-            tab.Controls.Add(btnSave);
+                var qr = new QRCode(data);
+                return qr.GetGraphic(8, Color.White, Color.FromArgb(44, 44, 44), drawQuietZones: true);
+            }
         }
 
         // ─────────────────────────────────────────────────────────────────────
         // Helpers de UI
         // ─────────────────────────────────────────────────────────────────────
 
-        private Button MakeButton(string text, Color back)
+        // ─────────────────────────────────────────────────────────────────────
+        // Espacio en disco
+        // ─────────────────────────────────────────────────────────────────────
+
+        private void UpdateDiskSpace()
         {
-            var btn = new Button
+            try
             {
-                Text      = text,
-                Font      = new Font("Segoe UI", 11f, FontStyle.Bold),
-                BackColor = back,
-                ForeColor = Color.White,
-                FlatStyle = FlatStyle.Flat,
-                Cursor    = Cursors.Hand,
-                TextAlign = ContentAlignment.MiddleCenter
-            };
-            btn.FlatAppearance.BorderSize = 0;
-            return btn;
+                string folder = !string.IsNullOrEmpty(_settings.ObsFolder)
+                    ? _settings.ObsFolder
+                    : Application.StartupPath;
+
+                var drive = new DriveInfo(Path.GetPathRoot(folder));
+                long free  = drive.AvailableFreeSpace;
+                long total = drive.TotalSize;
+                _diskUsedPercent = 1.0 - (double)free / total;
+
+                double freeGb = free / 1_073_741_824.0;
+
+                lblDriveName.Text = $"DISCO ({drive.Name.TrimEnd('\\')})";
+                lblDiskFree.Text  = $"{freeGb:F1} GB libres";
+                pnlDiskBarBg.Invalidate();
+            }
+            catch
+            {
+                lblDriveName.Text = "DISCO";
+                lblDiskFree.Text  = "N/D";
+            }
+
+            UpdateFolderButton();
         }
 
-        private Label MakeLabel(string text, ref int y)
+        private void UpdateFolderButton()
         {
-            var lbl = new Label
+            if (!string.IsNullOrEmpty(_settings.ObsFolder) && Directory.Exists(_settings.ObsFolder))
             {
-                Text     = text,
-                Location = new Point(14, y),
-                Size     = new Size(350, 18),
-                Font     = new Font("Segoe UI", 9f, FontStyle.Bold),
-                AutoSize = false
-            };
-            y += 22;
-            return lbl;
+                btnOpenFolder.Text      = "→  " + _settings.ObsFolder;
+                btnOpenFolder.ForeColor = Color.FromArgb(0, 120, 212);
+            }
+            else if (!string.IsNullOrEmpty(_settings.ObsFolder))
+            {
+                btnOpenFolder.Text      = "→  " + _settings.ObsFolder + "  (carpeta no encontrada)";
+                btnOpenFolder.ForeColor = Color.FromArgb(200, 100, 50);
+            }
+            else
+            {
+                btnOpenFolder.Text      = "→  Sin configurar — ve a Ajustes";
+                btnOpenFolder.ForeColor = Color.FromArgb(138, 138, 138);
+            }
+        }
+
+        private void PnlDiskBarBg_Paint(object sender, PaintEventArgs e)
+        {
+            var panel = (Panel)sender;
+            int fillWidth = (int)(panel.Width * _diskUsedPercent);
+            if (fillWidth <= 0) return;
+
+            using (var brush = new SolidBrush(GetDiskBarColor(_diskUsedPercent)))
+                e.Graphics.FillRectangle(brush, 0, 0, fillWidth, panel.Height);
+        }
+
+        private Color GetDiskBarColor(double used)
+        {
+            // Verde → Amarillo (0 – 65%)
+            if (used <= 0.65)
+                return Lerp(Color.FromArgb(22, 163, 74), Color.FromArgb(234, 179, 8), used / 0.65);
+
+            // Amarillo → Naranja (65 – 85%)
+            if (used <= 0.85)
+                return Lerp(Color.FromArgb(234, 179, 8), Color.FromArgb(249, 115, 22), (used - 0.65) / 0.20);
+
+            // Naranja → Rojo (85 – 100%)
+            return Lerp(Color.FromArgb(249, 115, 22), Color.FromArgb(220, 38, 38), (used - 0.85) / 0.15);
+        }
+
+        private static Color Lerp(Color a, Color b, double t)
+        {
+            t = Math.Max(0, Math.Min(1, t));
+            return Color.FromArgb(
+                (int)(a.R + (b.R - a.R) * t),
+                (int)(a.G + (b.G - a.G) * t),
+                (int)(a.B + (b.B - a.B) * t));
         }
 
         private void SetStatus(string msg, Color? color = null)
         {
             _statusLabel.Text      = msg;
-            _statusLabel.ForeColor = color.HasValue ? color.Value : SystemColors.ControlText;
+            _statusLabel.ForeColor = color ?? Color.FromArgb(61, 185, 110);
+        }
+
+        // ─────────────────────────────────────────────────────────────────────
+        // Tab bar personalizada
+        // ─────────────────────────────────────────────────────────────────────
+
+        private static readonly string[] _tabLabels = { "GRABACIÓN", "OBS CONTROL", "AJUSTES" };
+
+        private void TabControl_DrawItem(object sender, DrawItemEventArgs e)
+        {
+            var g      = e.Graphics;
+            bool sel   = (e.Index == _tabControl.SelectedIndex);
+            var bounds = e.Bounds;
+
+            // Fondo de la barra de pestañas
+            using (var bg = new SolidBrush(Color.FromArgb(26, 26, 26)))
+                g.FillRectangle(bg, bounds);
+
+            // Texto de la pestaña
+            Color fg = sel ? Color.White : Color.FromArgb(138, 138, 138);
+            TextRenderer.DrawText(g, _tabLabels[e.Index], _tabLabelFont, bounds, fg,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+
+            // Indicador azul (Windows Fluent) en el borde superior de la pestaña
+            // (TabAlignment=Bottom → el borde superior del tab strip es el lado pegado al contenido)
+            if (sel)
+            {
+                int iw = bounds.Width / 3;
+                var ind = new Rectangle(bounds.X + (bounds.Width - iw) / 2, bounds.Y + 2, iw, 3);
+                using (var b = new SolidBrush(Color.FromArgb(0, 120, 212)))
+                    g.FillRectangle(b, ind);
+            }
         }
 
         // ─────────────────────────────────────────────────────────────────────
@@ -418,13 +317,29 @@ namespace ObsHelper
             string file = GetNewestFile();
             if (file != null)
             {
-                _lblLastFile.Text      = Path.GetFileName(file);
-                _lblLastFile.ForeColor = Color.Black;
+                _lblLastFile.Text       = Path.GetFileName(file);
+                _lblLastFile.ForeColor  = Color.White;
+                lblFileSubtext.Text     = Path.GetDirectoryName(file);
+                lblFileSubtext.ForeColor = Color.FromArgb(90, 90, 90);
+
+                lock (_apiLock)
+                {
+                    _lastFileForApi     = Path.GetFileName(file);
+                    _lastFilePathForApi = Path.GetDirectoryName(file);
+                }
             }
             else
             {
-                _lblLastFile.Text      = "Sin archivos detectados";
-                _lblLastFile.ForeColor = Color.Gray;
+                _lblLastFile.Text        = "Sin archivos detectados";
+                _lblLastFile.ForeColor   = Color.FromArgb(173, 170, 170);
+                lblFileSubtext.Text      = "Inicia una grabacion para ver los resultados aqui";
+                lblFileSubtext.ForeColor = Color.FromArgb(90, 90, 90);
+
+                lock (_apiLock)
+                {
+                    _lastFileForApi     = null;
+                    _lastFilePathForApi = null;
+                }
             }
         }
 
@@ -464,7 +379,7 @@ namespace ObsHelper
             switch (state)
             {
                 case ObsConnectionState.Connecting:
-                    _lblObsStatus.Text      = "●  Conectando…";
+                    _lblObsStatus.Text      = "Conectando...";
                     _lblObsStatus.ForeColor = Color.DarkOrange;
                     _btnConnect.Enabled     = false;
                     _btnDisconnect.Enabled  = false;
@@ -472,8 +387,9 @@ namespace ObsHelper
                     break;
 
                 case ObsConnectionState.Connected:
-                    _lblObsStatus.Text      = "●  Conectado";
-                    _lblObsStatus.ForeColor = Color.FromArgb(16, 124, 16);
+                    _isObsConnected         = true;
+                    _lblObsStatus.Text      = "Conectado";
+                    _lblObsStatus.ForeColor = Color.FromArgb(61, 185, 110);
                     _btnConnect.Enabled     = false;
                     _btnDisconnect.Enabled  = true;
                     _btnStartRecord.Enabled = true;
@@ -482,14 +398,16 @@ namespace ObsHelper
                     break;
 
                 case ObsConnectionState.Disconnected:
-                    _lblObsStatus.Text      = "●  Desconectado";
-                    _lblObsStatus.ForeColor = Color.Gray;
+                    _isObsConnected         = false;
+                    _isRecording            = false;
+                    _lblObsStatus.Text      = "Desconectado";
+                    _lblObsStatus.ForeColor = Color.FromArgb(173, 170, 170);
                     _btnConnect.Enabled     = true;
                     _btnDisconnect.Enabled  = false;
                     _btnStartRecord.Enabled = false;
                     _btnStopRecord.Enabled  = false;
                     _lblRecordStatus.Text      = "●  Inactiva";
-                    _lblRecordStatus.ForeColor = Color.Gray;
+                    _lblRecordStatus.ForeColor = Color.FromArgb(173, 170, 170);
                     SetStatus("Desconectado de OBS.");
                     break;
             }
@@ -497,16 +415,17 @@ namespace ObsHelper
 
         private void OnObsRecordingStateChanged(object sender, bool isRecording)
         {
+            _isRecording = isRecording;
             if (isRecording)
             {
-                _lblRecordStatus.Text      = "●  Grabando";
-                _lblRecordStatus.ForeColor = Color.FromArgb(196, 43, 28);
+                _lblRecordStatus.Text      = "⏺  Grabando";
+                _lblRecordStatus.ForeColor = Color.FromArgb(255, 113, 99);
                 SetStatus("OBS grabando.", Color.FromArgb(196, 43, 28));
             }
             else
             {
                 _lblRecordStatus.Text      = "●  Inactiva";
-                _lblRecordStatus.ForeColor = Color.Gray;
+                _lblRecordStatus.ForeColor = Color.FromArgb(173, 170, 170);
                 SetStatus("Grabación detenida.");
                 RefreshLastFile();
             }
@@ -523,13 +442,9 @@ namespace ObsHelper
 
         private async void BtnConnect_Click(object sender, EventArgs e)
         {
-            string host     = _settings.ObsWsHost;
-            int    port     = _settings.ObsWsPort;
-            string password = _settings.ObsWsPassword;
-
             try
             {
-                await _obsClient.ConnectAsync(host, port, password);
+                await _obsClient.ConnectAsync(_settings.ObsWsHost, _settings.ObsWsPort, _settings.ObsWsPassword);
             }
             catch (Exception ex)
             {
@@ -620,8 +535,27 @@ namespace ObsHelper
             SetStatus(procs.Length > 0 ? "Reproductor cerrado." : "No había ningún reproductor abierto.");
         }
 
+        private void BtnRefresh_Click(object sender, EventArgs e) => RefreshLastFile();
         private void BtnKeep_Click  (object sender, EventArgs e) => MoveFile(".keep",  "Archivo conservado");
         private void BtnDelete_Click(object sender, EventArgs e) => MoveFile(".trash", "Archivo eliminado");
+
+        private void BtnOpenFolder_Click(object sender, EventArgs e)
+        {
+            string folder = _settings.ObsFolder;
+            if (string.IsNullOrEmpty(folder))
+            {
+                SetStatus("No hay carpeta configurada. Ve a Ajustes.", Color.OrangeRed);
+                _tabControl.SelectedIndex = 2;
+                return;
+            }
+            if (!Directory.Exists(folder))
+            {
+                SetStatus("La carpeta no existe: " + folder, Color.OrangeRed);
+                return;
+            }
+            try   { Process.Start("explorer.exe", folder); }
+            catch (Exception ex) { SetStatus("Error al abrir el explorador: " + ex.Message, Color.OrangeRed); }
+        }
 
         // ─────────────────────────────────────────────────────────────────────
         // Handlers – pestaña Configuración
@@ -684,6 +618,7 @@ namespace ObsHelper
             Logger.Info($"Configuración guardada — ObsFolder={_settings.ObsFolder} | WsHost={_settings.ObsWsHost}:{_settings.ObsWsPort}");
             SetStatus("Configuración guardada.", Color.FromArgb(16, 124, 16));
             RefreshLastFile();
+            UpdateDiskSpace();
         }
 
         // ─────────────────────────────────────────────────────────────────────
@@ -694,6 +629,9 @@ namespace ObsHelper
         {
             base.OnFormClosing(e);
             Logger.Info("Cerrando aplicación...");
+            _diskTimer?.Stop();
+            _diskTimer?.Dispose();
+            StopWebServer();
             if (_obsClient != null)
             {
                 try { await _obsClient.DisconnectAsync(); } catch { }
